@@ -1,0 +1,42 @@
+namespace dash.lib
+
+test "macOS processes keep names with spaces" {
+    let rows = parse_unix_processes("  410     1 01-00:17:57  38.4  93360 /System/WindowServer\n 77 1 12:51 2,0 2048 /Applications/My App.app/My App\n\n", "  410 /System/WindowServer -daemon\n", false)
+    assert rows.len() == 2
+    assert rows[0] == Process { pid: 410, parent: 1, age_s: 87_477, cpu_tenths: 384, rss_kb: 93360, command: "/System/WindowServer", arguments: "/System/WindowServer -daemon" }
+    assert rows[1].cpu_tenths == 20 && rows[1].age_s == 771 && base_name(rows[1].command) == "My App"
+}
+
+test "linux uses the command line when the name is cut short or renamed" {
+    assert linux_command("systemd-resolve", "/usr/lib/systemd/systemd-resolved") == "/usr/lib/systemd/systemd-resolved"
+    assert linux_command("MainThread", "node /usr/bin/gemini") == "node"
+    assert linux_command("claude", "claude --resume") == "claude"
+    assert linux_command("kworker/0:1H-kbl", "[kworker/0:1H-kblockd]") == "kworker/0:1H-kbl"
+}
+
+test "macOS ports are not repeated" {
+    let rows = parse_lsof_ports("p699\ncControlCenter\nf9\nn*:7000\nf10\nn*:7000\np12\ncnode\nf3\nn[::1]:3000\n")
+    assert rows == [Port { port: 7000, address: "all", pid: 699, name: "ControlCenter" }, Port { port: 3000, address: "[::1]", pid: 12, name: "node" }]
+}
+
+test "linux ports work with and without a visible program" {
+    let rows = parse_ss_ports("LISTEN 0      4096       127.0.0.1:5432      0.0.0.0:*    users:((\"postgres\",pid=12,fd=5))\nLISTEN 0 128 [::]:22 [::]:*\n")
+    assert rows == [Port { port: 5432, address: "127.0.0.1", pid: 12, name: "postgres" }, Port { port: 22, address: "all", pid: 0, name: "" }]
+}
+
+test "windows ports" {
+    assert parse_windows_ports("445\t::\t4\tSystem\r\n") == [Port { port: 445, address: "all", pid: 4, name: "System" }]
+}
+
+test "windows processes skip the idle process" {
+    let rows = parse_windows_processes("0\t0\t0\t700\t8\tSystem Idle Process\t\r\n70\t60\t99\t3\t10\tnode.exe\tnode.exe a.js\r\n")
+    assert rows == [Process { pid: 70, parent: 60, age_s: 99, cpu_tenths: 30, rss_kb: 10, command: "node", arguments: "node.exe a.js" }]
+}
+
+test "tail starts at a whole line" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.log", "first\nsecond\nthird\n")?
+        assert tail("a.log", 1000)? == "first\nsecond\nthird\n"
+        assert tail("a.log", 8)? == "third\n"
+    }
+}

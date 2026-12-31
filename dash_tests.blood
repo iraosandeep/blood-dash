@@ -1,0 +1,84 @@
+namespace dash
+
+fn sample() -> State {
+    let s = State.new(true)
+    let _ = update(mut s, .Procs { rows: [Proc { pid: 410, cpu_tenths: 384, rss_kb: 93360, name: "WindowServer" }, Proc { pid: 77, cpu_tenths: 20, rss_kb: 2097152, name: "My App" }] })
+    let _ = update(mut s, .Ports { rows: dash.lib.parse_lsof_ports("p12\ncnode\nf3\nn[::1]:3000\np699\ncControlCenter\nf9\nn*:7000\n") })
+    let _ = update(mut s, .Repos { rows: [parse_repo("shop", "# branch.oid abc\n# branch.head main\n# branch.ab +2 -1\n1 .M N... a\n? new.txt\n")] })
+    let _ = update(mut s, .Logs { lines: ["started", "ERROR: disk full"] })
+    s
+}
+
+fn key(code: u32, mods: u8 = 0) -> terminal.Event { .Key { code, mods, kind: terminal.KEY_PRESS } }
+
+test "repository status is counted" {
+    let r = parse_repo("shop", "# branch.head main\n# branch.ab +2 -1\n1 .M N... a\n2 R. N... b\nu UU N... c\n? d\n")
+    assert r.branch == "main"
+    assert repo_status(r) == "1 conflicts 2 changed 1 new ↑2 ↓1"
+    assert repo_status(parse_repo("x", "# branch.head main\n")) == "clean"
+}
+
+test "a wide screen shows all four panes" {
+    let s = sample()
+    let app = tui.TestApp.new<Msg>(120, 30)
+    app.draw { mut v => draw(mut s, mut v) }
+    for text in ["WindowServer", "38.4%", "2.0 GB", "3000", "ControlCenter", "shop", "1 changed 1 new", "ERROR: disk full", "sort by memory"] {
+        assert app.contains(text)
+    }
+}
+
+test "a small screen shows only the active pane" {
+    let s = sample()
+    let app = tui.TestApp.new<Msg>(60, 15)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("WindowServer") && !app.contains("ControlCenter")
+    let _ = on_event(mut s, key(terminal.KEY_TAB))
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("ControlCenter") && !app.contains("WindowServer")
+}
+
+test "filtering hides other rows and escape clears it" {
+    let s = sample()
+    let typed: Vec<u32> = ['/', 'M', 'y', 'q']
+    for c in typed { let _ = on_event(mut s, key(c)) }
+    assert s.filter == "Myq" && visible(s, PROCS).is_empty()
+    let _ = on_event(mut s, key(terminal.KEY_BACKSPACE))
+    assert visible(s, PROCS).len() == 1
+    let _ = on_event(mut s, key(terminal.KEY_ESCAPE))
+    assert visible(s, PROCS).len() == 2 && !s.filtering
+}
+
+test "m sorts by memory" {
+    let s = sample()
+    assert s.procs[0].name == "WindowServer"
+    let _ = on_event(mut s, key('m'))
+    assert s.procs[0].name == "My App"
+}
+
+test "logs follow the end only when the last line is selected" {
+    let s = sample()
+    assert s.tables[LOGS].selected == 1
+    let _ = update(mut s, .Logs { lines: ["a", "b", "c"] })
+    assert s.tables[LOGS].selected == 2
+    s.active = LOGS
+    let _ = on_event(mut s, key(terminal.KEY_UP))
+    let _ = update(mut s, .Logs { lines: ["a", "b", "c", "d"] })
+    assert s.tables[LOGS].selected == 1
+}
+
+test "a failed command keeps the old rows and shows why" {
+    let s = sample()
+    let _ = update(mut s, .Failed { pane: PORTS, reason: "lsof timed out" })
+    let app = tui.TestApp.new<Msg>(120, 30)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("lsof timed out") && app.contains("ControlCenter")
+}
+
+test "arguments" {
+    let .Some(o) = parse_args(["--log", "a.log", "code"]) else { assert false; return }
+    assert o.logs == ["a.log"] && o.roots == ["code"]
+    assert parse_args(["--log"]) is .None
+    assert parse_args(["--help"]) is .None
+    let .Some(once) = parse_args(["--once"]) else { assert false; return }
+    assert once.once && once.roots == ["."]
+}

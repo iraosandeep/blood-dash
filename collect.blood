@@ -1,0 +1,76 @@
+/// Gathers what each pane shows.
+namespace dash
+
+pub enum Msg {
+    Procs { rows: Vec<Proc> },
+    Ports { rows: Vec<dash.lib.Port> },
+    Repos { rows: Vec<Repo> },
+    Logs { lines: Vec<str> },
+    Failed { pane: u64, reason: str },
+    Focus { pane: u64 },
+}
+
+pub fn read_procs() -> Msg needs { std.sys.Process } {
+    let rows: Vec<Proc> = []
+    for p in dash.lib.processes() {
+        rows.push(Proc { pid: p.pid, cpu_tenths: p.cpu_tenths, rss_kb: p.rss_kb, name: dash.lib.base_name(p.command) })
+    }
+    if rows.is_empty() { .Failed { pane: PROCS, reason: "could not list processes" } } else { .Procs { rows: move rows } }
+}
+
+pub fn read_ports() -> Msg needs { std.sys.Process } {
+    match dash.lib.ports() {
+        .Ok(rows) => .Ports { rows: rows.clone() },
+        .Err(reason) => .Failed { pane: PORTS, reason: reason.clone() },
+    }
+}
+
+/// Git repositories at `root` and up to two folders below it.
+pub fn find_repos(root: str, depth: u64) -> Vec<str> needs { std.sys.Fs } {
+    if std.sys.Fs.exists(std.path.join(root, ".git")) ?? false { return [root.clone()] }
+    let out: Vec<str> = []
+    if depth == 0 { return out }
+    let entries = std.sys.Fs.list(root) ?? []
+    for e in entries {
+        if e.kind is .Dir && !e.name.starts_with(".") && e.name != "node_modules" {
+            for r in find_repos(std.path.join(root, e.name), depth - 1) { out.push(r.clone()) }
+        }
+    }
+    out
+}
+
+fn failed_repo(name: str, reason: str) -> Repo {
+    Repo { name: name.clone(), branch: "", ahead: 0, behind: 0, changed: 0, untracked: 0, conflicts: 0, error: reason.clone() }
+}
+
+/// `--no-optional-locks` keeps this from getting in the way of git commands you run yourself.
+fn read_repo(path: str) -> Repo needs { std.sys.Process } {
+    let name = dash.lib.base_name(path)
+    match dash.lib.capture("git", ["--no-optional-locks", "-C", path.clone(), "status", "--porcelain=v2", "--branch"], 10) {
+        .Ok(out) => if out.status is .Code { code: 0 } { parse_repo(name, out.stdout) } else { failed_repo(name, dash.lib.first_line(out.stderr)) },
+        .Err(reason) => failed_repo(name, reason),
+    }
+}
+
+pub fn read_repos(roots: Vec<str>) -> Msg needs { std.sys.Process, std.sys.Fs, std.tasks.Tasks } {
+    let paths: Vec<str> = []
+    for root in roots {
+        let full = std.path.resolve(root) ?? root.clone()
+        for p in find_repos(full, 2) { if !paths.contains(p) { paths.push(p.clone()) } }
+    }
+    let rows = std.tasks.par_map(paths) { p => read_repo(p) }
+    std.sort.sort_by_key(mut rows) { r => std.text.ascii_lower_str(r.name) }
+    .Repos { rows: move rows }
+}
+
+/// The last 500 lines or so of each log file.
+pub fn read_logs(files: Vec<str>) -> Msg needs { std.sys.Fs } {
+    let lines: Vec<str> = []
+    for f in files {
+        let prefix = if files.len() > 1 { "${dash.lib.base_name(f)}: " } else { "" }
+        let text = try { dash.lib.tail(f, 131_072)? } catch { std.sys.IoError { .. } => { return .Failed { pane: LOGS, reason: "could not read ${f}" } } }
+        let all = text.lines()
+        for i in all.len().saturating_sub(500)..all.len() { lines.push("${prefix}${all[i]}") }
+    }
+    .Logs { lines: move lines }
+}

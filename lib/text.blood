@@ -1,0 +1,44 @@
+/// Small text helpers.
+namespace dash.lib
+
+/// The next space-separated field at or after `at`; moves `at` past it.
+pub fn next_field(line: str, mut at: u64) -> str {
+    while at < line.len() && line.byte(at) == ' ' { at += 1 }
+    let start = at
+    while at < line.len() && line.byte(at) != ' ' { at += 1 }
+    line[start..at].clone()
+}
+
+pub fn number(s: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(s)
+    n
+}
+
+/// Reads "38.4" (or "38,4" in some locales) as 384.
+pub fn parse_tenths(s: str) -> u64 {
+    let parts = s.replace(",", ".").split(".")
+    let whole = std.num.parse_u64(parts[0]) ?? 0
+    let tenth = if parts.len() > 1 && parts[1].len() > 0 { std.num.parse_u64(parts[1][0..1]) ?? 0 } else { 0 }
+    whole * 10 + tenth
+}
+
+/// The last part of a path that uses either kind of slash.
+pub fn base_name(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    let last = parts[parts.len() - 1].clone()
+    if last.is_empty() { path.clone() } else { last }
+}
+
+pub fn first_line(s: str) -> str {
+    let lines = s.trim().lines()
+    if lines.len() > 0 { lines[0].clone() } else { "" }
+}
+
+pub fn format_memory(kb: u64) -> str {
+    if kb >= 1_048_576 {
+        let tenths = kb * 10 / 1_048_576
+        "${tenths / 10}.${tenths % 10} GB"
+    } else {
+        "${kb / 1024} MB"
+    }
+}

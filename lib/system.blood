@@ -1,0 +1,230 @@
+/// Reads processes, ports and log files on macOS, Linux and Windows. The parsers are pure, so every
+/// system's tests cover all three formats.
+namespace dash.lib
+
+@derive(Eq, Show)
+pub struct Process {
+    pub pid: u64,
+    pub parent: u64,
+    pub age_s: u64,
+    pub cpu_tenths: u64,
+    pub rss_kb: u64,
+    /// The program's path or name.
+    pub command: str,
+    /// The full command line, when the system lets this user see it.
+    pub arguments: str,
+}
+
+@derive(Eq, Show)
+pub struct Port { pub port: u64, pub address: str, pub pid: u64, pub name: str }
+
+const WINDOWS_PROCESSES: str = r"$ErrorActionPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;$c=@{};Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Property IDProcess,PercentProcessorTime|%{$c[[long]$_.IDProcess]=$_.PercentProcessorTime};$n=Get-Date;Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate,WorkingSetSize,Name,CommandLine|%{$a=0;if($_.CreationDate){$a=[long]($n-$_.CreationDate).TotalSeconds};@([long]$_.ProcessId,[long]$_.ParentProcessId,$a,[long]$c[[long]$_.ProcessId],[long]($_.WorkingSetSize/1KB),$_.Name,(([string]$_.CommandLine) -replace '\s',' ')) -join [char]9}"
+
+const WINDOWS_PORTS: str = r"$ErrorActionPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;$p=@{};Get-Process|%{$p[[long]$_.Id]=$_.ProcessName};Get-NetTCPConnection -State Listen|%{@($_.LocalPort,$_.LocalAddress,$_.OwningProcess,$p[[long]$_.OwningProcess]) -join [char]9}"
+
+/// Runs a program and returns its output, or `.Err` with a short reason to show.
+pub fn capture(program: str, args: Vec<str>, seconds: u64) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, seconds * 1_000_000_000)
+    try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(if kind is .TimedOut { "${program} timed out" } else { "could not run ${program}" })
+    }
+}
+
+/// A program's output, or `""` if it could not run.
+pub fn output_of(program: str, args: Vec<str>, seconds: u64) -> str needs { std.sys.Process } {
+    match capture(program, args, seconds) { .Ok(out) => out.stdout.clone(), .Err(_) => "" }
+}
+
+/// Reads elapsed time from `ps`: `[[days-]hours:]minutes:seconds`.
+pub fn parse_elapsed(s: str) -> u64 {
+    let days: u64 = 0
+    let clock = s.clone()
+    let halves = s.split("-")
+    if halves.len() == 2 {
+        days = std.num.parse_u64(halves[0]) ?? 0
+        clock = halves[1].clone()
+    }
+    let total: u64 = 0
+    for part in clock.split(":") { total = total * 60 + (std.num.parse_u64(part) ?? 0) }
+    days * 86_400 + total
+}
+
+/// Linux cuts program names to 15 characters, and some programs rename their main thread. The
+/// start of the command line is better in those cases.
+fn linux_command(name: str, arguments: str) -> str {
+    if name.len() < 15 && name != "MainThread" { return name.clone() }
+    let at: u64 = 0
+    let first = next_field(arguments, mut at)
+    if first.is_empty() || first.starts_with("[") { name.clone() } else { first }
+}
+
+/// Parses `ps -axo pid=,ppid=,etime=,pcpu=,rss=,comm=` and `ps -axo pid=,args=`.
+pub fn parse_unix_processes(listing: str, arguments: str, linux: bool) -> Vec<Process> {
+    let command_lines: Map<u64, str> = Map.new()
+    for line in arguments.lines() {
+        let at: u64 = 0
+        let pid = next_field(line, mut at)
+        if number(pid) is .Some(id) { command_lines.insert(id, line[at..line.len()].trim()) }
+    }
+    let out: Vec<Process> = []
+    for line in listing.lines() {
+        let at: u64 = 0
+        let pid = next_field(line, mut at)
+        let parent = next_field(line, mut at)
+        let elapsed = next_field(line, mut at)
+        let cpu = next_field(line, mut at)
+        let rss = next_field(line, mut at)
+        if number(pid) is .Some(id) {
+            let name = line[at..line.len()].trim()
+            let args = command_lines.lookup(id) ?? ""
+            out.push(Process {
+                pid: id,
+                parent: std.num.parse_u64(parent) ?? 0,
+                age_s: parse_elapsed(elapsed),
+                cpu_tenths: parse_tenths(cpu),
+                rss_kb: std.num.parse_u64(rss) ?? 0,
+                command: if linux { linux_command(name, args) } else { name },
+                arguments: args,
+            })
+        }
+    }
+    out
+}
+
+/// Parses the tab-separated rows of `WINDOWS_PROCESSES`. Process 0 is the idle time, not a program.
+pub fn parse_windows_processes(text: str) -> Vec<Process> {
+    let out: Vec<Process> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 7 { continue }
+        let pid = std.num.parse_u64(f[0]) ?? 0
+        if pid == 0 { continue }
+        out.push(Process {
+            pid,
+            parent: std.num.parse_u64(f[1]) ?? 0,
+            age_s: std.num.parse_u64(f[2]) ?? 0,
+            cpu_tenths: (std.num.parse_u64(f[3]) ?? 0) * 10,
+            rss_kb: std.num.parse_u64(f[4]) ?? 0,
+            command: if f[5].ends_with(".exe") { f[5][0..f[5].len() - 4].clone() } else { f[5].clone() },
+            arguments: f[6].trim(),
+        })
+    }
+    out
+}
+
+/// Every running process, or an empty list if the system would not list them.
+pub fn processes() -> Vec<Process> needs { std.sys.Process } {
+    if std.os.target() is .Windows {
+        return parse_windows_processes(output_of("powershell", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_PROCESSES], 20))
+    }
+    let listing = output_of("ps", ["-axo", "pid=,ppid=,etime=,pcpu=,rss=,comm="], 5)
+    let arguments = output_of("ps", ["-axww", "-o", "pid=,args="], 5)
+    parse_unix_processes(listing, arguments, std.os.target() is .Linux)
+}
+
+/// Adds a port unless this process already has it, which happens when it listens on IPv4 and IPv6.
+fn add_port(mut out: Vec<Port>, port: u64, address: str, pid: u64, name: str) {
+    for p in out { if p.pid == pid && p.port == port { return } }
+    let shown = if address == "*" || address == "0.0.0.0" || address == "::" || address == "[::]" { "all" } else { address.clone() }
+    out.push(Port { port, address: shown, pid, name: name.clone() })
+}
+
+/// Splits `address:port`. The address can contain colons.
+fn split_address(s: str) -> Option<(str, u64)> {
+    let parts = s.split(":")
+    let last = parts[parts.len() - 1].clone()
+    if parts.len() < 2 { return .None }
+    match number(last) {
+        .Some(port) => .Some((s[0..s.len() - last.len() - 1].clone(), port)),
+        .None => .None,
+    }
+}
+
+/// Parses `lsof -Fpcn` (macOS): a `p` and `c` line for each process, then an `n` line per socket.
+pub fn parse_lsof_ports(text: str) -> Vec<Port> {
+    let out: Vec<Port> = []
+    let pid: u64 = 0
+    let name = ""
+    for line in text.lines() {
+        if line.len() < 2 { continue }
+        let rest = line[1..line.len()].clone()
+        match line.byte(0) {
+            'p' => { pid = std.num.parse_u64(rest) ?? 0 }
+            'c' => { name = rest }
+            'n' => if split_address(rest) is .Some((address, port)) { add_port(mut out, port, address, pid, name) }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Parses `ss -Hltnp` (Linux). It leaves out the program for processes of other users.
+pub fn parse_ss_ports(text: str) -> Vec<Port> {
+    let out: Vec<Port> = []
+    for line in text.lines() {
+        let at: u64 = 0
+        for _ in 0..3u64 { let _ = next_field(line, mut at) }
+        let local = next_field(line, mut at)
+        let name = ""
+        let pid: u64 = 0
+        let quoted = line.split("\"")
+        if quoted.len() >= 3 {
+            name = quoted[1].clone()
+            let after = quoted[2].split("pid=")
+            if after.len() >= 2 { pid = std.num.parse_u64(after[1].split(",")[0]) ?? 0 }
+        }
+        if split_address(local) is .Some((address, port)) { add_port(mut out, port, address, pid, name) }
+    }
+    out
+}
+
+/// Parses the tab-separated rows of `WINDOWS_PORTS`.
+pub fn parse_windows_ports(text: str) -> Vec<Port> {
+    let out: Vec<Port> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 4 { continue }
+        if number(f[0]) is .Some(port) { add_port(mut out, port, f[1], std.num.parse_u64(f[2]) ?? 0, f[3].trim()) }
+    }
+    out
+}
+
+/// Every listening TCP port, in order, or `.Err` with a short reason to show.
+pub fn ports() -> Result<Vec<Port>, str> needs { std.sys.Process } {
+    let result = match std.os.target() {
+        .Windows => capture("powershell", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_PORTS], 20),
+        .Linux => capture("ss", ["-Hltnp"], 10),
+        _ => capture("lsof", ["-nP", "-w", "-iTCP", "-sTCP:LISTEN", "-Fpcn"], 10),
+    }
+    match result {
+        // `lsof` exits with 1 when nothing is listening, so only its error text means a failure.
+        .Ok(out) => {
+            if out.stdout.is_empty() && !out.stderr.trim().is_empty() { return .Err(first_line(out.stderr)) }
+            let rows = match std.os.target() {
+                .Windows => parse_windows_ports(out.stdout),
+                .Linux => parse_ss_ports(out.stdout),
+                _ => parse_lsof_ports(out.stdout),
+            }
+            std.sort.sort_by_key(mut rows) { p => p.port }
+            .Ok(move rows)
+        }
+        .Err(reason) => .Err(reason.clone()),
+    }
+}
+
+/// The last whole lines of a file, reading at most `max_bytes`.
+pub fn tail(path: str, max_bytes: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.len
+    if size == 0 { return "" }
+    let start = size.saturating_sub(max_bytes)
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read_exact_at(fd, start, size - start)?)
+    if start == 0 { return text }
+    let newline = text.find("\n") ?? 0
+    text[newline + 1..text.len()].clone()
+}

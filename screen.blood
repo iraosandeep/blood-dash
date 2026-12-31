@@ -1,0 +1,313 @@
+/// The dashboard's state, how it is drawn, and what each key does.
+namespace dash
+
+pub const PROCS: u64 = 0
+pub const PORTS: u64 = 1
+pub const REPOS: u64 = 2
+pub const LOGS: u64 = 3
+const PANES: u64 = 4
+
+@derive(Copy)
+enum Tone { Plain, Quiet, Ok, Warn, Danger }
+
+struct Line { cells: Vec<str>, tone: Tone }
+
+pub struct State {
+    pub procs: Vec<Proc>,
+    pub ports: Vec<dash.lib.Port>,
+    pub repos: Vec<Repo>,
+    pub logs: Vec<str>,
+    pub has_log_files: bool,
+    pub loaded: Vec<bool>,
+    pub errors: Vec<str>,
+    pub tables: Vec<tui.kit.TableState>,
+    pub active: u64,
+    pub zoomed: bool,
+    pub by_memory: bool,
+    pub filter: str,
+    pub filtering: bool,
+    /// Rows that fit in a pane, set on each draw so that keys know how far a page is.
+    pub view_rows: u64,
+}
+
+pub fn State.new(has_log_files: bool) -> State {
+    State {
+        procs: [], ports: [], repos: [], logs: [],
+        has_log_files,
+        loaded: [false, false, false, !has_log_files],
+        errors: ["", "", "", ""],
+        tables: Vec.filled(PANES, tui.kit.TableState.new()),
+        active: PROCS,
+        zoomed: false,
+        by_memory: false,
+        filter: "",
+        filtering: false,
+        view_rows: 10,
+    }
+}
+
+fn matches(s: State, pane: u64, text: str) -> bool {
+    pane != s.active || s.filter.is_empty()
+        || std.text.ascii_lower_str(text).contains(std.text.ascii_lower_str(s.filter))
+}
+
+/// Indexes of the pane's rows that match the filter. The filter applies to the active pane only.
+fn visible(s: State, pane: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if pane == PROCS {
+        for i in 0..s.procs.len() { if matches(s, pane, "${s.procs[i].pid} ${s.procs[i].name}") { out.push(i) } }
+    } else if pane == PORTS {
+        for i in 0..s.ports.len() { if matches(s, pane, "${s.ports[i].port} ${s.ports[i].name} ${s.ports[i].pid}") { out.push(i) } }
+    } else if pane == REPOS {
+        for i in 0..s.repos.len() { if matches(s, pane, "${s.repos[i].name} ${s.repos[i].branch}") { out.push(i) } }
+    } else {
+        for i in 0..s.logs.len() { if matches(s, pane, s.logs[i]) { out.push(i) } }
+    }
+    out
+}
+
+fn sort_procs(mut rows: Vec<Proc>, by_memory: bool) {
+    std.sort.sort_by_key(mut rows) { p => std.u64.MAX - (if by_memory { p.rss_kb } else { p.cpu_tenths }) }
+}
+
+fn clamp_all(mut s: State) {
+    for i in 0..PANES {
+        let n = visible(s, i).len()
+        let rows = s.view_rows
+        s.tables[i].clamp(n, rows)
+    }
+}
+
+pub fn update(mut s: State, move msg: Msg) -> tui.Action {
+    match move msg {
+        .Procs { rows } => {
+            s.procs = rows
+            sort_procs(mut s.procs, s.by_memory)
+            loaded(mut s, PROCS)
+        }
+        .Ports { rows } => { s.ports = rows; loaded(mut s, PORTS) }
+        .Repos { rows } => { s.repos = rows; loaded(mut s, REPOS) }
+        .Logs { lines } => {
+            let n = visible(s, LOGS).len()
+            let at_end = n == 0 || s.tables[LOGS].selected + 1 >= n
+            s.logs = lines
+            loaded(mut s, LOGS)
+            if at_end {
+                let count = visible(s, LOGS).len()
+                let rows = s.view_rows
+                s.tables[LOGS].select(count.saturating_sub(1), count, rows)
+            }
+        }
+        .Failed { pane, reason } => { s.errors[pane] = reason; s.loaded[pane] = true }
+        .Focus { pane } => { focus(mut s, pane) }
+    }
+    clamp_all(mut s)
+    .Redraw
+}
+
+fn loaded(mut s: State, pane: u64) {
+    s.loaded[pane] = true
+    s.errors[pane] = ""
+}
+
+fn focus(mut s: State, pane: u64) {
+    if pane != s.active {
+        s.active = pane
+        s.filter = ""
+        s.filtering = false
+    }
+}
+
+pub fn on_event(mut s: State, ev: terminal.Event) -> tui.Action {
+    let (code, mods, kind) = match ev {
+        .Key { code, mods, kind, .. } => (code, mods, kind),
+        .Resize { .. } => { return .Redraw }
+        _ => { return .None }
+    }
+    if kind == terminal.KEY_RELEASE { return .None }
+    if (mods & terminal.MOD_CTRL) != 0 && code == 'c' { return .Quit }
+    if s.filtering {
+        if (mods & terminal.MOD_CTRL) == 0 { dash.lib.edit_filter(mut s.filter, mut s.filtering, code) }
+        clamp_all(mut s)
+        return .Redraw
+    }
+    let n = visible(s, s.active).len()
+    let rows = s.view_rows
+    let pane = s.active
+    if s.tables[pane].handle_key(ev, n, rows) { return .Redraw }
+    if mods & terminal.MOD_CTRL != 0 { return .None }
+    if code == 'q' { return .Quit }
+    if code == terminal.KEY_TAB {
+        let step = if mods & terminal.MOD_SHIFT != 0 { PANES - 1 } else { 1 }
+        focus(mut s, (s.active + step) % PANES)
+    } else if code >= '1' && code <= '4' {
+        focus(mut s, (code - '1').to_u64())
+    } else if code == terminal.KEY_ENTER || code == 'z' {
+        s.zoomed = !s.zoomed
+    } else if code == '/' {
+        focus(mut s, pane)
+        s.filtering = true
+    } else if code == 'm' {
+        s.by_memory = !s.by_memory
+        sort_procs(mut s.procs, s.by_memory)
+    } else if code == terminal.KEY_ESCAPE {
+        s.filter = ""
+        s.zoomed = false
+    } else {
+        return .None
+    }
+    clamp_all(mut s)
+    .Redraw
+}
+
+fn columns(s: State, pane: u64) -> Vec<tui.kit.TableCol> {
+    if pane == PROCS {
+        let cpu = if s.by_memory { "CPU" } else { "CPU ↓" }
+        let memory = if s.by_memory { "MEMORY ↓" } else { "MEMORY" }
+        [dash.lib.column("PID", .fixed(6), true), dash.lib.column(cpu, .fixed(7), true), dash.lib.column(memory, .fixed(9), true), dash.lib.column("NAME", .Fill)]
+    } else if pane == PORTS {
+        [dash.lib.column("PORT", .fixed(5), true), dash.lib.column("ADDRESS", .fixed(15)), dash.lib.column("PID", .fixed(6), true), dash.lib.column("PROCESS", .Fill)]
+    } else if pane == REPOS {
+        [dash.lib.column("REPO", .Fill), dash.lib.column("BRANCH", .Fill), dash.lib.column("STATUS", .Fill)]
+    } else {
+        [dash.lib.column("", .Fill)]
+    }
+}
+
+pub fn repo_status(r: Repo) -> str {
+    if !r.error.is_empty() { return r.error.clone() }
+    let parts: Vec<str> = []
+    if r.conflicts > 0 { parts.push("${r.conflicts} conflicts") }
+    if r.changed > 0 { parts.push("${r.changed} changed") }
+    if r.untracked > 0 { parts.push("${r.untracked} new") }
+    if r.ahead > 0 { parts.push("↑${r.ahead}") }
+    if r.behind > 0 { parts.push("↓${r.behind}") }
+    if parts.is_empty() { "clean" } else { std.text.join(parts, " ") }
+}
+
+fn log_tone(line: str) -> Tone {
+    let l = std.text.ascii_lower_str(line)
+    if l.contains("error") || l.contains("fatal") || l.contains("panic") { .Danger }
+    else if l.contains("warn") { .Warn }
+    else { .Plain }
+}
+
+fn line_at(s: State, pane: u64, i: u64) -> Line {
+    if pane == PROCS {
+        let p = s.procs[i]
+        let tone: Tone = if p.cpu_tenths >= 800 { .Danger } else if p.cpu_tenths >= 300 { .Warn } else { .Plain }
+        Line { cells: ["${p.pid}", "${p.cpu_tenths / 10}.${p.cpu_tenths % 10}%", dash.lib.format_memory(p.rss_kb), p.name.clone()], tone }
+    } else if pane == PORTS {
+        let p = s.ports[i]
+        Line { cells: ["${p.port}", p.address.clone(), if p.pid == 0 { "–" } else { "${p.pid}" }, if p.name.is_empty() { "(another user)" } else { p.name.clone() }], tone: .Plain }
+    } else if pane == REPOS {
+        let r = s.repos[i]
+        let tone: Tone = if r.conflicts > 0 || !r.error.is_empty() { .Danger }
+            else if r.changed + r.untracked > 0 { .Warn }
+            else if r.ahead + r.behind > 0 { .Plain }
+            else { .Ok }
+        Line { cells: [r.name.clone(), r.branch.clone(), repo_status(r)], tone }
+    } else {
+        Line { cells: [s.logs[i].clone()], tone: log_tone(s.logs[i]) }
+    }
+}
+
+fn ink(th: tui.Theme, tone: Tone) -> ui.tokens.PackedColor {
+    match tone {
+        .Plain => th.text.foreground,
+        .Quiet => th.quiet.foreground,
+        .Ok => th.ok.foreground,
+        .Warn => th.warn.foreground,
+        .Danger => th.danger.foreground,
+    }
+}
+
+fn title(pane: u64) -> str {
+    if pane == PROCS { "Processes" } else if pane == PORTS { "Ports" } else if pane == REPOS { "Git" } else { "Logs" }
+}
+
+fn empty_text(s: State, pane: u64) -> str {
+    if !s.loaded[pane] { "Loading…" }
+    else if pane == s.active && !s.filter.is_empty() { "No matches" }
+    else if pane == PORTS { "Nothing is listening" }
+    else if pane == REPOS { "No git repositories found" }
+    else if pane == LOGS && !s.has_log_files { "Start with --log FILE to follow a log" }
+    else { "Nothing to show" }
+}
+
+fn draw_pane(s: State, mut v: tui.View<Msg>, pane: u64) {
+    let th = v.theme()
+    let active = pane == s.active
+    let items = visible(s, pane)
+    let table = s.tables[pane]
+    let cols = columns(s, pane)
+    v.col_keyed(title(pane), width: .FillWeight { weight: 1 }, height: .FillWeight { weight: 1 }, border: .Rounded, border_color: if active { th.border_focus } else { th.border }, padding: .x(1), clip: true) { mut v =>
+        v.on_click(.Focus { pane })
+        v.row(width: .Fill, height: .fixed(1), gap: 1) { mut v =>
+            v.text("${pane + 1} ${title(pane)}", foreground: if active { th.accent.foreground } else { th.title.foreground }, bold: true)
+            v.text("${items.len()}", foreground: th.quiet.foreground)
+            if active && (s.filtering || !s.filter.is_empty()) {
+                v.text("/${s.filter}${if s.filtering { "▏" } else { "" }}", foreground: th.warn.foreground)
+            }
+            if !s.errors[pane].is_empty() { v.text_untrusted(s.errors[pane], foreground: th.danger.foreground) }
+        }
+        if pane != LOGS { tui.kit.table_header(mut v, "head", cols, table, 1) }
+        if items.is_empty() { v.text(empty_text(s, pane), foreground: th.quiet.foreground) }
+        let rows = if pane == LOGS { s.view_rows + 1 } else { s.view_rows }
+        let (first, end) = table.visible_bounds(items.len(), rows)
+        for i in first..end {
+            let line = line_at(s, pane, items[i])
+            let color = ink(th, line.tone)
+            let picked = active && i == table.selected
+            v.indexed(i) { mut v =>
+                v.row_keyed("row", width: .Fill, height: .fixed(1), gap: 1, background: if picked { th.selected } else { ui.tokens.PackedColor.default() }) { mut v =>
+                    for c in 0..cols.len() {
+                        v.text_untrusted(line.cells[c], width: cols[c].width, height: .fixed(1), foreground: color, align: cols[c].align)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Shows all four panes, or only the active one when zoomed or when the terminal is small.
+pub fn draw(mut s: State, mut v: tui.View<Msg>) {
+    let w = v.width().to_u64()
+    let h = v.height().to_u64()
+    let single = s.zoomed || w < 100 || h < 20
+    let pane_height = if single { h.saturating_sub(1) } else { h.saturating_sub(1) / 2 }
+    // Two border rows, the title and the column headings.
+    s.view_rows = std.num.max(pane_height.saturating_sub(4), 1)
+    clamp_all(mut s)
+    v.col(width: .Fill, height: .Fill) { mut v =>
+        if single {
+            draw_pane(s, mut v, s.active)
+        } else {
+            for r in 0..2u64 {
+                v.row(width: .Fill, height: .fixed(pane_height.to_u16())) { mut v =>
+                    draw_pane(s, mut v, r * 2)
+                    draw_pane(s, mut v, r * 2 + 1)
+                }
+            }
+            v.spacer(.Fill, .Fill)
+        }
+        let hints: Vec<tui.kit.KeyHint> = if s.filtering {
+            [dash.lib.hint("type", "to filter"), dash.lib.hint("enter", "keep"), dash.lib.hint("esc", "clear")]
+        } else {
+            [dash.lib.hint("tab", "next pane"), dash.lib.hint("↑↓", "move"), dash.lib.hint("enter", "zoom"), dash.lib.hint("/", "filter"), dash.lib.hint("m", if s.by_memory { "sort by CPU" } else { "sort by memory" }), dash.lib.hint("q", "quit")]
+        }
+        tui.kit.key_hints(mut v, "hints", hints)
+    }
+}
+
+/// The first rows of every pane as plain text.
+pub fn as_text(s: State) -> str {
+    let out = ""
+    for pane in 0..PANES {
+        let items = visible(s, pane)
+        out.push("${title(pane)}: ${items.len()}\n")
+        if !s.errors[pane].is_empty() { out.push("  error: ${s.errors[pane]}\n") }
+        for i in 0..std.num.min(items.len(), 10) { out.push("  ${terminal.sanitize(std.text.join(line_at(s, pane, items[i]).cells, "  "))}\n") }
+    }
+    out
+}

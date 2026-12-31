@@ -1,0 +1,40 @@
+/// Rows for the process and git panes, and the parser for `git status`.
+namespace dash
+
+@derive(Eq, Show)
+pub struct Proc { pub pid: u64, pub cpu_tenths: u64, pub rss_kb: u64, pub name: str }
+
+@derive(Eq, Show)
+pub struct Repo {
+    pub name: str,
+    pub branch: str,
+    pub ahead: u64,
+    pub behind: u64,
+    pub changed: u64,
+    pub untracked: u64,
+    pub conflicts: u64,
+    pub error: str,
+}
+
+/// Parses `git status --porcelain=v2 --branch`.
+pub fn parse_repo(name: str, text: str) -> Repo {
+    let r = Repo { name: name.clone(), branch: "?", ahead: 0, behind: 0, changed: 0, untracked: 0, conflicts: 0, error: "" }
+    for line in text.lines() {
+        if line.starts_with("# branch.head ") {
+            r.branch = line["# branch.head ".len()..line.len()].clone()
+        } else if line.starts_with("# branch.ab ") {
+            let at = "# branch.ab ".len()
+            let ahead = dash.lib.next_field(line, mut at)
+            let behind = dash.lib.next_field(line, mut at)
+            r.ahead = std.num.parse_u64(ahead.replace("+", "")) ?? 0
+            r.behind = std.num.parse_u64(behind.replace("-", "")) ?? 0
+        } else if line.starts_with("1 ") || line.starts_with("2 ") {
+            r.changed += 1
+        } else if line.starts_with("u ") {
+            r.conflicts += 1
+        } else if line.starts_with("? ") {
+            r.untracked += 1
+        }
+    }
+    r
+}
