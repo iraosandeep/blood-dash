@@ -2,6 +2,8 @@
 
 Shows processes, listening ports, git repositories and logs on one terminal screen, on macOS, Linux and Windows. It only reads information, and sends nothing off your computer.
 
+![blood-dash switching panes, filtering ports and following a log](docs/demo.gif)
+
 Written in [Blood](https://github.com/anomalyco/blood).
 
 ## Install
@@ -18,7 +20,7 @@ Windows, in PowerShell:
 irm https://raw.githubusercontent.com/iraosandeep/blood-dash/main/install.ps1 | iex
 ```
 
-The installers check each download's SHA-256 and don't need administrator rights. Set `INSTALL_DIR` to choose another folder. To uninstall, delete `blood-dash` from `~/.local/bin`, or `%LOCALAPPDATA%\Programs\blood-dash` on Windows.
+The installers check each download's SHA-256 and don't need administrator rights. Set `INSTALL_DIR` to choose another folder.
 
 | System | Needs |
 |---|---|
@@ -27,6 +29,17 @@ The installers check each download's SHA-256 and don't need administrator rights
 | Windows 10 or 11 | x86-64; experimental, because Blood's Windows support is |
 
 The git pane also needs `git`.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `blood-dash help` | Lists every command, option and key |
+| `blood-dash version` | Prints the version |
+| `blood-dash update` | Installs the latest version. Add `--check` to only look, or `--force` to reinstall |
+| `blood-dash uninstall` | Removes the program |
+
+Versions before 0.2.0 don't have these commands. To update one, run the install command again.
 
 ## Use
 
@@ -61,3 +74,5 @@ blood build dash.main -o blood-dash
 ```
 
 Every push is built, tested and run on all the systems above. Pushing a tag such as `v0.1.0` publishes a release.
+
+The recording uses invented data. To make it again, run `docs/demo/record.sh`, which needs Docker.

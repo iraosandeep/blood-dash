@@ -1,11 +1,11 @@
 /// A terminal dashboard: processes, listening ports, git repositories and logs on one screen.
 namespace dash
 
-const USAGE: str = "usage: blood-dash [--once] [--log FILE]... [FOLDER]...\n\nShows processes, listening ports, git repositories and logs on one screen.\nLooks for repositories in each FOLDER, up to two levels down (default: the current folder).\n--once prints one reading as text and exits.\n"
+const USAGE: str = "blood-dash: processes, listening ports, git repositories and logs on one screen\n\nUsage:\n  blood-dash [OPTIONS] [FOLDER]...   Open the dashboard\n  blood-dash update                  Install the latest version\n  blood-dash update --check          Only say whether there is a new version\n  blood-dash version                 Print the version\n  blood-dash uninstall               Remove the program\n  blood-dash help                    Print this help\n\nIt looks for repositories in each FOLDER, up to two levels down. The default is the current folder.\nFor a folder named like a command, write ./update.\n\nOptions:\n  --log FILE   Also follow a log file. Can be given more than once.\n  --once       Print one reading as text and exit\n\nKeys:\n  tab, 1-4   switch pane        /   filter\n  up, down   move               m   sort by memory or CPU\n  enter      full screen        q   quit"
 
 struct Options { roots: Vec<str>, logs: Vec<str>, once: bool }
 
-/// `.None` means the arguments were wrong or asked for help.
+/// `.None` means the arguments were wrong.
 fn parse_args(args: Vec<str>) -> Option<Options> {
     let o = Options { roots: [], logs: [], once: false }
     let i: u64 = 0
@@ -51,7 +51,9 @@ fn print_once(o: Options) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.S
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
-        let .Some(options) = parse_args(std.os.args()) else {
+        let args = std.os.args()
+        if parse_command(args) is .Some(c) { return run_command(c) }
+        let .Some(options) = parse_args(args) else {
             std.sys.Stdio.eprintln(USAGE)
             return 2
         }

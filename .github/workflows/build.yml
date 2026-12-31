@@ -63,6 +63,12 @@ jobs:
             newest=$(echo "$needs" | grep -E '^GLIBC_[0-9.]+$' | tail -1)
             [ "$(printf '%s\n' "$newest" GLIBC_2.34 | sort -V | tail -1)" = GLIBC_2.34 ]
           done
+      - name: Check the version
+        run: |
+          want=$(sed -n 's/.*version: "\(.*\)".*/\1/p' package.blood | head -1)
+          [ "$(./dist/blood-dash version | tr -d '\r')" = "blood-dash $want" ]
+          if [ "$GITHUB_REF_TYPE" = tag ]; then [ "$GITHUB_REF_NAME" = "v$want" ]; fi
+          ./dist/blood-dash help
       - name: Read this machine
         run: |
           echo "a log line" > "$RUNNER_TEMP/test.log"
@@ -142,6 +148,11 @@ jobs:
         run: |
           sh install.sh
           "$HOME/.local/bin/blood-dash" --once .
+          "$HOME/.local/bin/blood-dash" update --check
+          "$HOME/.local/bin/blood-dash" update --force
+          "$HOME/.local/bin/blood-dash" version
+          "$HOME/.local/bin/blood-dash" uninstall
+          [ ! -e "$HOME/.local/bin/blood-dash" ]
       - if: runner.os == 'Windows'
         shell: powershell
         run: |
@@ -149,5 +160,8 @@ jobs:
           $dir = "$env:LOCALAPPDATA\Programs\blood-dash"
           & "$dir\blood-dash.exe" --once .
           if ($LASTEXITCODE) { exit 1 }
+          & "$dir\blood-dash.exe" update --force
+          if ($LASTEXITCODE) { exit 1 }
+          & "$dir\blood-dash.exe" version
           if ($LASTEXITCODE) { exit 1 }
           if ([Environment]::GetEnvironmentVariable('Path', 'User') -notlike "*$dir*") { throw 'not on PATH' }
